@@ -1,11 +1,13 @@
-// ESTIMATOR HUB — Windows Phase 1 core.
-// Local-first: data lives on this machine only (localStorage interim layer,
-// export/import JSON backup). Starts empty. Nothing is emailed or submitted
+// ESTIMATOR HUB — Windows Phase 2/3.
+// Local-first: data lives on this machine only, in SQLite under %APPDATA%
+// (Phase 2; legacy localStorage imported once). Export/import JSON backup
+// retained. Starts empty. Nothing is emailed or submitted
 // automatically. AI drafts; the estimator approves.
 // AI rules: default No AI (free). Each user brings their own key, stored in
 // Windows Credential Manager via Tauri commands (never in data/backups/logs),
 // or Ollama local, or copy-prompt. No embedded keys, ever.
 import { checkForUpdates, installUpdate } from "./updater.js";
+import { changeOrderTotals, contractValue, sovTotals, jobCostTotals, scheduleSummary, submittalSummary } from "./project-math.js";
 
 const DB_KEY = "estimator-hub-db-v1";
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
@@ -16,10 +18,50 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 function emptyDb() {
   return { version: 1, records: [], audit: [], settings: { company: "", aiMode: "none", aiProvider: "gemini", aiModel: "", ollamaUrl: "http://localhost:11434", ollamaModel: "" } };
 }
-let db;
-try { db = JSON.parse(localStorage.getItem(DB_KEY)) || emptyDb(); } catch { db = emptyDb(); }
-if (!db.records) db = emptyDb();
-function save() { localStorage.setItem(DB_KEY, JSON.stringify(db)); }
+let db = emptyDb();
+let storageInfo = { mode: "browser", schemaVersion: null, dbPath: "" };
+let saveTimer = null;
+function save() {
+  if (storageInfo.mode === "sqlite") {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      tauriInvoke("db_save", { state: { records: db.records, audit: db.audit, settings: db.settings } })
+        .catch((e) => console.error("db_save failed", e));
+    }, 250);
+  } else {
+    try { localStorage.setItem(DB_KEY, JSON.stringify(db)); } catch {}
+  }
+}
+async function initDb() {
+  if (inTauri()) {
+    try {
+      const res = await tauriInvoke("db_load");
+      storageInfo = { mode: "sqlite", schemaVersion: res.schemaVersion, dbPath: res.dbPath };
+      if (res.state && Array.isArray(res.state.records) && !res.empty) {
+        db = { version: 2, records: res.state.records, audit: res.state.audit || [],
+               settings: { ...emptyDb().settings, ...(res.state.settings || {}) } };
+        return;
+      }
+      // One-time import of Phase 1 localStorage data, if present.
+      try {
+        const legacy = JSON.parse(localStorage.getItem(DB_KEY));
+        if (legacy && Array.isArray(legacy.records) && legacy.records.length) {
+          db = { version: 2, records: legacy.records, audit: legacy.audit || [],
+                 settings: { ...emptyDb().settings, ...(legacy.settings || {}) } };
+          audit("import", `Imported ${legacy.records.length} records from Phase 1 local storage into SQLite`);
+          save();
+          return;
+        }
+      } catch {}
+      if (res.state && res.state.settings && Object.keys(res.state.settings).length)
+        db.settings = { ...db.settings, ...res.state.settings };
+      return;
+    } catch (e) { console.error("db_load failed, falling back to localStorage", e); }
+  }
+  try { db = JSON.parse(localStorage.getItem(DB_KEY)) || emptyDb(); } catch { db = emptyDb(); }
+  if (!db.records) db = emptyDb();
+  db.settings = { ...emptyDb().settings, ...(db.settings || {}) };
+}
 function audit(action, summary) { db.audit.unshift({ id: uid(), action, summary, at: now() }); db.audit = db.audit.slice(0, 500); }
 function addRecord(kind, data, oppId = null, projectId = null) {
   const r = { id: uid(), kind, opp_id: oppId, project_id: projectId, title: data.title || data.name || kind, status: data.status || "", data, created_at: now(), updated_at: now() };
@@ -29,6 +71,7 @@ function updateRecord(r, patch) { Object.assign(r.data, patch); r.title = r.data
 function deleteRecord(r) { db.records = db.records.filter((x) => x.id !== r.id); audit("delete", `${r.kind}: ${r.title}`); save(); }
 const byKind = (k) => db.records.filter((r) => r.kind === k);
 const forOpp = (k, oppId) => db.records.filter((r) => r.kind === k && r.opp_id === oppId);
+const forProject = (k, projectId) => db.records.filter((r) => r.kind === k && r.project_id === projectId);
 
 // ---------- estimate math (deterministic) ----------
 function estimateTotals(lines, mk) {
@@ -111,7 +154,7 @@ function localExtract(text) {
 }
 
 // ---------- UI ----------
-let view = { area: "today", oppId: null, step: 0, libTab: "suppliers", manageTab: "inbox", projectId: null };
+let view = { area: "today", oppId: null, step: 0, libTab: "suppliers", manageTab: "inbox", projectId: null, projTab: "overview" };
 const app = document.getElementById("app");
 const AREAS = [["today", "Today"], ["bids", "Bids"], ["projects", "Projects"], ["library", "Library"], ["manage", "Manage"]];
 const STEPS = ["Overview", "Bid Start", "Documents & review", "Takeoff", "Estimate", "Supplier quotes", "Standards check", "Proposal"];
@@ -417,20 +460,223 @@ function stepProposal(body, opp) {
 
 function vProjects(main) {
   const projects = byKind("project");
+  if (view.projectId) {
+    const proj = projects.find((x) => x.id === view.projectId);
+    if (proj) return vProjectDetail(main, proj);
+    view.projectId = null;
+  }
   main.innerHTML = `<div class="row"><div><h1>Projects</h1><p class="sub">Won work. Convert a won bid from the Bids board, or add manually.</p></div>
     <div class="spacer"></div><button class="primary" id="new-proj">+ New project</button></div>
-    ${projects.length ? `<div class="grid">${projects.map((p) => `<div class="card"><h3>${esc(p.data.title)}</h3>
+    ${projects.length ? `<div class="grid">${projects.map((p) => {
+      const cos = forProject("change_order", p.id);
+      return `<div class="card"><h3>${esc(p.data.title)}</h3>
       <div class="muted">${esc(p.data.client || "")}</div>
-      <p><span class="badge ok">${esc(p.data.status || "Active")}</span> <span class="muted">Budget ${cad(p.data.budget)}</span></p>
-      <button class="small danger" data-del="${p.id}">Delete</button></div>`).join("")}</div>`
-      : `<div class="empty">No projects yet.</div>`}
-    <div class="notice">Phase 1 gap (honest): schedule/submittals/change orders, billing/SOV/holdback and safety modules from the web platform are not ported yet. Projects here track title/client/status/budget only.</div>`;
+      <p><span class="badge ok">${esc(p.data.status || "Active")}</span>
+      <span class="muted">Contract ${cad(contractValue(p, cos))}</span></p>
+      <div class="row"><button data-open-proj="${p.id}">Open</button>
+      <button class="small danger" data-del="${p.id}">Delete</button></div></div>`; }).join("")}</div>`
+      : `<div class="empty">No projects yet.</div>`}`;
   main.querySelector("#new-proj").onclick = () => formModal("New project", [
     { id: "title", label: "Project name *" }, { id: "client", label: "Client" },
-    { id: "budget", label: "Budget (CAD)", type: "number" },
+    { id: "budget", label: "Original contract / budget (CAD)", type: "number" },
+    { id: "holdbackPct", label: "Holdback % (e.g. 10)", type: "number", value: 10 },
     { id: "status", label: "Status", type: "select", options: ["Active", "On hold", "Complete"] },
-  ], (v) => { if (v.title.trim()) { addRecord("project", v); render(); } });
-  main.querySelectorAll("[data-del]").forEach((b) => b.onclick = () => { deleteRecord(db.records.find((r) => r.id === b.dataset.del)); render(); });
+  ], (v) => { if (v.title.trim()) { const pr = addRecord("project", v); view.projectId = pr.id; view.projTab = "overview"; render(); } });
+  main.querySelectorAll("[data-open-proj]").forEach((b) => b.onclick = () => { view.projectId = b.dataset.openProj; view.projTab = "overview"; render(); });
+  main.querySelectorAll("[data-del]").forEach((b) => b.onclick = () => {
+    const pr = projects.find((x) => x.id === b.dataset.del);
+    if (confirm(`Delete project "${pr.data.title}" and all its records?`)) {
+      db.records = db.records.filter((r) => r.id !== pr.id && r.project_id !== pr.id);
+      audit("delete", `project: ${pr.data.title}`); save(); render();
+    }
+  });
+}
+
+const PROJ_TABS = [["overview", "Overview"], ["schedule", "Schedule"], ["submittals", "Submittals"],
+  ["cos", "Change Orders"], ["billing", "Billing / SOV"], ["jobcost", "Job Cost"], ["safety", "Safety"]];
+
+function vProjectDetail(main, proj) {
+  const cos = forProject("change_order", proj.id);
+  const coT = changeOrderTotals(cos);
+  main.innerHTML = `<div class="row"><button id="back-proj">← Projects</button><div>
+      <h1 style="font-size:22px">${esc(proj.data.title)}</h1>
+      <div class="muted">${esc(proj.data.client || "")} · ${esc(proj.data.status || "Active")} ·
+      Contract ${cad(contractValue(proj, cos))} (original ${cad(proj.data.budget)} + approved COs ${cad(coT.approved)})</div></div></div>
+    <div class="tabs">${PROJ_TABS.map(([id, l]) => `<button class="tab ${view.projTab === id ? "active" : ""}" data-ptab="${id}">${l}</button>`).join("")}</div>
+    <div id="proj-body"></div>`;
+  main.querySelector("#back-proj").onclick = () => { view.projectId = null; render(); };
+  main.querySelectorAll("[data-ptab]").forEach((b) => b.onclick = () => { view.projTab = b.dataset.ptab; render(); });
+  const body = main.querySelector("#proj-body");
+  ({ overview: projOverview, schedule: projSchedule, submittals: projSubmittals, cos: projCOs,
+     billing: projBilling, jobcost: projJobCost, safety: projSafety })[view.projTab](body, proj);
+}
+
+// Generic project-record table (same pattern as bid lines).
+function projTable(body, proj, kind, cols, addLabel, fields, extraHtml = "") {
+  const lines = forProject(kind, proj.id);
+  body.innerHTML = `<div class="row"><div class="spacer"></div><button class="primary" id="add-pline">${addLabel}</button></div>
+    ${lines.length ? `<table><tr>${cols.map((c) => `<th class="${c.num ? "num" : ""}">${c.label}</th>`).join("")}<th></th></tr>
+      ${lines.map((l) => `<tr>${cols.map((c) => `<td class="${c.num ? "num" : ""}">${esc(c.fmt ? c.fmt(l.data) : l.data[c.id] ?? "")}</td>`).join("")}
+        <td><button class="small" data-edit="${l.id}">Edit</button>
+        <button class="small danger" data-del="${l.id}">Delete</button></td></tr>`).join("")}</table>`
+      : `<div class="empty">Nothing here yet. Starts empty — your data only.</div>`}
+    <div id="proj-extra">${extraHtml}</div>`;
+  const openForm = (existing) => formModal(existing ? `Edit — ${addLabel.replace("+ Add ", "")}` : addLabel,
+    fields.map((f) => ({ ...f, value: existing ? existing.data[f.id] : f.value })),
+    (v) => { if (existing) updateRecord(existing, v); else addRecord(kind, v, null, proj.id); render(); });
+  body.querySelector("#add-pline").onclick = () => openForm(null);
+  body.querySelectorAll("[data-edit]").forEach((b) => b.onclick = () => openForm(db.records.find((r) => r.id === b.dataset.edit)));
+  body.querySelectorAll("[data-del]").forEach((b) => b.onclick = () => { deleteRecord(db.records.find((r) => r.id === b.dataset.del)); render(); });
+  return lines;
+}
+
+function projOverview(body, proj) {
+  const today = new Date().toISOString().slice(0, 10);
+  const sch = scheduleSummary(forProject("schedule_task", proj.id), today);
+  const subs = submittalSummary(forProject("submittal", proj.id));
+  const sov = sovTotals(forProject("sov_line", proj.id), proj.data.holdbackPct ?? 10);
+  const jc = jobCostTotals(forProject("job_cost", proj.id));
+  body.innerHTML = `<div class="grid">
+    <div class="card"><div class="kpi">${cad(contractValue(proj, forProject("change_order", proj.id)))}</div><div class="muted">Contract value (incl. approved COs)</div></div>
+    <div class="card"><div class="kpi">${sov.percentComplete.toFixed(1)}%</div><div class="muted">Billed progress (SOV earned)</div></div>
+    <div class="card"><div class="kpi">${cad(sov.currentDue)}</div><div class="muted">Current billing due (net of holdback)</div></div>
+    <div class="card"><div class="kpi">${sch.done}/${sch.total}</div><div class="muted">Schedule tasks complete${sch.overdue ? ` · <b>${sch.overdue} overdue</b>` : ""}</div></div>
+    <div class="card"><div class="kpi">${subs.submitted + subs.revise}</div><div class="muted">Submittals awaiting action</div></div>
+    <div class="card"><div class="kpi">${cad(jc.variance)}</div><div class="muted">Job-cost variance (budget − actual)</div></div>
+    </div>
+    <div class="card" style="margin-top:14px"><h3>Project settings</h3>
+    <p class="muted">Holdback ${esc(proj.data.holdbackPct ?? 10)}% · Status ${esc(proj.data.status || "Active")}</p>
+    <button id="edit-proj">Edit project</button></div>`;
+  body.querySelector("#edit-proj").onclick = () => formModal("Edit project", [
+    { id: "title", label: "Project name", value: proj.data.title }, { id: "client", label: "Client", value: proj.data.client },
+    { id: "budget", label: "Original contract / budget (CAD)", type: "number", value: proj.data.budget },
+    { id: "holdbackPct", label: "Holdback %", type: "number", value: proj.data.holdbackPct ?? 10 },
+    { id: "status", label: "Status", type: "select", options: ["Active", "On hold", "Complete"], value: proj.data.status },
+  ], (v) => { updateRecord(proj, v); render(); });
+}
+
+function projSchedule(body, proj) {
+  const today = new Date().toISOString().slice(0, 10);
+  const tasks = forProject("schedule_task", proj.id);
+  const sch = scheduleSummary(tasks, today);
+  body.innerHTML = `<h2 style="margin-top:0">Schedule</h2>
+    <p class="muted">${sch.done}/${sch.total} complete · ${sch.inProgress} in progress · ${sch.overdue} overdue.</p><div id="t"></div>`;
+  projTable(body.querySelector("#t"), proj, "schedule_task",
+    [{ id: "title", label: "Task" }, { id: "owner", label: "Owner" }, { id: "start", label: "Start" },
+     { id: "finish", label: "Finish" }, { id: "status", label: "Status" },
+     { id: "pct", label: "%", num: true, fmt: (d) => `${Number(d.percentComplete) || 0}%` }],
+    "+ Add schedule task",
+    [{ id: "title", label: "Task *" }, { id: "owner", label: "Owner / trade" },
+     { id: "start", label: "Start", type: "date" }, { id: "finish", label: "Finish", type: "date" },
+     { id: "status", label: "Status", type: "select", options: ["Not started", "In progress", "Complete", "Delayed"] },
+     { id: "percentComplete", label: "% complete", type: "number", value: 0 },
+     { id: "notes", label: "Notes" }]);
+}
+
+function projSubmittals(body, proj) {
+  const subs = forProject("submittal", proj.id);
+  const s = submittalSummary(subs);
+  body.innerHTML = `<h2 style="margin-top:0">Submittals</h2>
+    <p class="muted">${s.total} total · ${s.submitted} submitted · ${s.approved + s.approvedAsNoted} approved · ${s.revise} revise & resubmit.</p><div id="t"></div>`;
+  projTable(body.querySelector("#t"), proj, "submittal",
+    [{ id: "title", label: "Submittal" }, { id: "specSection", label: "Spec section" },
+     { id: "submitted", label: "Submitted" }, { id: "requiredBy", label: "Required by" }, { id: "status", label: "Status" }],
+    "+ Add submittal",
+    [{ id: "title", label: "Submittal *" }, { id: "specSection", label: "Spec section" },
+     { id: "submitted", label: "Date submitted", type: "date" }, { id: "requiredBy", label: "Required by", type: "date" },
+     { id: "status", label: "Status", type: "select", options: ["Draft", "Submitted", "Approved", "Approved as noted", "Revise & resubmit", "Rejected"] },
+     { id: "notes", label: "Notes" }]);
+}
+
+function projCOs(body, proj) {
+  const cos = forProject("change_order", proj.id);
+  const t = changeOrderTotals(cos);
+  body.innerHTML = `<h2 style="margin-top:0">Change Orders</h2>
+    <p class="muted">Only <b>Approved</b> COs change the contract value. Pending exposure: ${cad(t.pending)}.</p><div id="t"></div>`;
+  projTable(body.querySelector("#t"), proj, "change_order",
+    [{ id: "title", label: "CO" }, { id: "number", label: "#" },
+     { id: "amount", label: "Amount", num: true, fmt: (d) => cad(d.amount) },
+     { id: "days", label: "Days", num: true }, { id: "status", label: "Status" }, { id: "date", label: "Date" }],
+    "+ Add change order",
+    [{ id: "title", label: "Description *" }, { id: "number", label: "CO number" },
+     { id: "amount", label: "Amount (CAD, negative = credit)", type: "number" },
+     { id: "days", label: "Schedule impact (days)", type: "number", value: 0 },
+     { id: "status", label: "Status", type: "select", options: ["Draft", "Pending", "Approved", "Rejected"] },
+     { id: "date", label: "Date", type: "date" }, { id: "notes", label: "Notes" }],
+    `<div class="card" style="margin-top:14px"><h3>Contract value</h3>
+     <table><tr><td>Original contract</td><td class="num">${cad(proj.data.budget)}</td></tr>
+     <tr><td>Approved COs (${cos.filter((c) => c.data.status === "Approved").length})</td><td class="num">${cad(t.approved)}</td></tr>
+     <tr><td><b>Current contract value</b></td><td class="num"><b>${cad(contractValue(proj, cos))}</b></td></tr>
+     <tr><td>Pending COs (not in contract)</td><td class="num">${cad(t.pending)}</td></tr></table></div>`);
+}
+
+function projBilling(body, proj) {
+  const lines = forProject("sov_line", proj.id);
+  const holdbackPct = proj.data.holdbackPct ?? 10;
+  const t = sovTotals(lines, holdbackPct);
+  body.innerHTML = `<h2 style="margin-top:0">Billing — Schedule of Values</h2>
+    <p class="muted">Holdback ${esc(holdbackPct)}% withheld from earned value. Update % complete and previously billed per line each billing period.</p><div id="t"></div>`;
+  projTable(body.querySelector("#t"), proj, "sov_line",
+    [{ id: "title", label: "SOV line" },
+     { id: "scheduledValue", label: "Scheduled", num: true, fmt: (d) => cad(d.scheduledValue) },
+     { id: "percentComplete", label: "% complete", num: true, fmt: (d) => `${Number(d.percentComplete) || 0}%` },
+     { id: "earned", label: "Earned", num: true, fmt: (d) => cad((Number(d.scheduledValue) || 0) * Math.min(100, Math.max(0, Number(d.percentComplete) || 0)) / 100) },
+     { id: "previouslyBilled", label: "Prev. billed (net)", num: true, fmt: (d) => cad(d.previouslyBilled) }],
+    "+ Add SOV line",
+    [{ id: "title", label: "SOV line *" },
+     { id: "scheduledValue", label: "Scheduled value (CAD)", type: "number" },
+     { id: "percentComplete", label: "% complete (0-100)", type: "number", value: 0 },
+     { id: "previouslyBilled", label: "Previously billed, net of holdback (CAD)", type: "number", value: 0 }],
+    `<div class="card" style="margin-top:14px"><h3>Billing summary</h3>
+     <table><tr><td>Scheduled total</td><td class="num">${cad(t.scheduled)}</td></tr>
+     <tr><td>Earned to date (${t.percentComplete.toFixed(1)}%)</td><td class="num">${cad(t.earned)}</td></tr>
+     <tr><td>Less holdback ${esc(holdbackPct)}%</td><td class="num">−${cad(t.holdback)}</td></tr>
+     <tr><td>Net earned</td><td class="num">${cad(t.netEarned)}</td></tr>
+     <tr><td>Less previously billed</td><td class="num">−${cad(t.previouslyBilled)}</td></tr>
+     <tr><td><b>Current amount due</b></td><td class="num"><b>${cad(t.currentDue)}</b></td></tr>
+     <tr><td>Balance to finish</td><td class="num">${cad(t.balanceToFinish)}</td></tr></table>
+     <p class="muted">Draft figures for your review — nothing is invoiced or sent automatically.</p></div>`);
+}
+
+function projJobCost(body, proj) {
+  const lines = forProject("job_cost", proj.id);
+  const t = jobCostTotals(lines);
+  body.innerHTML = `<h2 style="margin-top:0">Job Cost</h2>
+    <p class="muted">Budget vs committed vs actual, by category. Your figures only — nothing pre-filled.</p><div id="t"></div>`;
+  projTable(body.querySelector("#t"), proj, "job_cost",
+    [{ id: "title", label: "Cost line" }, { id: "category", label: "Category" },
+     { id: "budget", label: "Budget", num: true, fmt: (d) => cad(d.budget) },
+     { id: "committed", label: "Committed", num: true, fmt: (d) => cad(d.committed) },
+     { id: "actual", label: "Actual", num: true, fmt: (d) => cad(d.actual) },
+     { id: "variance", label: "Variance", num: true, fmt: (d) => cad((Number(d.budget) || 0) - (Number(d.actual) || 0)) }],
+    "+ Add job cost line",
+    [{ id: "title", label: "Cost line *" },
+     { id: "category", label: "Category", type: "select", options: ["Material", "Labour", "Subcontract", "Equipment", "Freight", "Other"] },
+     { id: "budget", label: "Budget (CAD)", type: "number" },
+     { id: "committed", label: "Committed / PO (CAD)", type: "number", value: 0 },
+     { id: "actual", label: "Actual to date (CAD)", type: "number", value: 0 }],
+    `<div class="card" style="margin-top:14px"><h3>Job cost summary</h3>
+     <table><tr><td>Budget</td><td class="num">${cad(t.budget)}</td></tr>
+     <tr><td>Committed</td><td class="num">${cad(t.committed)}</td></tr>
+     <tr><td>Actual (${t.percentSpent.toFixed(1)}% of budget)</td><td class="num">${cad(t.actual)}</td></tr>
+     <tr><td><b>Variance (budget − actual)</b></td><td class="num"><b>${cad(t.variance)}</b></td></tr>
+     <tr><td>Remaining (budget − max(committed, actual))</td><td class="num">${cad(t.remaining)}</td></tr></table></div>`);
+}
+
+function projSafety(body, proj) {
+  const items = forProject("safety_item", proj.id);
+  const open = items.filter((i) => i.data.status === "Open").length;
+  body.innerHTML = `<h2 style="margin-top:0">Safety</h2>
+    <p class="muted">Inspections, toolbox talks, incidents and corrective actions. ${open} open item(s).</p><div id="t"></div>`;
+  projTable(body.querySelector("#t"), proj, "safety_item",
+    [{ id: "title", label: "Item" }, { id: "type", label: "Type" }, { id: "date", label: "Date" },
+     { id: "owner", label: "Owner" }, { id: "status", label: "Status" }],
+    "+ Add safety item",
+    [{ id: "title", label: "Item *" },
+     { id: "type", label: "Type", type: "select", options: ["Inspection", "Toolbox talk", "Incident", "Near miss", "Corrective action", "Training"] },
+     { id: "date", label: "Date", type: "date" }, { id: "owner", label: "Owner" },
+     { id: "status", label: "Status", type: "select", options: ["Open", "Closed"] },
+     { id: "notes", label: "Notes", type: "textarea" }]);
 }
 
 const LIB = [["suppliers", "Suppliers", "supplier", [{ id: "name", label: "Name *" }, { id: "contact", label: "Contact" }, { id: "email", label: "Email" }, { id: "notes", label: "Notes" }]],
@@ -477,7 +723,11 @@ function vManage(main) {
       but a backup protects you if the computer dies. AI keys are <b>never</b> included in backups.</p>
       <div class="row"><button class="primary" id="export">Export backup (JSON)</button>
       <label style="margin:0">Import backup <input type="file" id="import" accept=".json" style="width:auto"></label></div>
-      <p class="muted">${db.records.length} records · ${db.audit.length} audit entries</p></div>
+      <p class="muted">${db.records.length} records · ${db.audit.length} audit entries</p>
+      <p class="muted">Storage: ${storageInfo.mode === "sqlite"
+        ? `SQLite (schema v${storageInfo.schemaVersion}) — ${esc(storageInfo.dbPath)}`
+        : "browser local storage (preview mode)"}. App updates never touch this data;
+      a backup copy is made automatically before any database migration.</p></div>
       <div class="card" style="margin-top:14px"><h3>Updates</h3><p class="muted" id="upd-status">Checking…</p>
       <button id="upd-check">Check for updates</button></div>`;
     body.querySelector("#export").onclick = () => {
@@ -563,4 +813,4 @@ function vManage(main) {
   }
 }
 
-render();
+initDb().then(render);
