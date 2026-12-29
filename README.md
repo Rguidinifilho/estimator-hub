@@ -30,7 +30,7 @@ configuracoes de IA com chave no Credential Manager e chamadas diretas
 **Fase 2 — dados locais robustos:** SQLite (rusqlite bundled) em
 `%APPDATA%/com.estimatorhub.app/estimator-hub.db`, separado do programa —
 atualizar nunca toca dados. Schema versionado (`meta.schema_version`, atual
-v2) com migracoes transacionais e **backup automatico do arquivo antes de
+v3) com migracoes transacionais e **backup automatico do arquivo antes de
 qualquer migracao** (`backups/`). Importacao unica dos dados da Fase 1
 (localStorage) na primeira abertura. Export/import JSON mantido (chaves de
 IA nunca incluidas). Salvamento transacional (replace completo numa
