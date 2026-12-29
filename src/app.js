@@ -1,4 +1,4 @@
-// ESTIMATOR HUB — Windows Phase 2/3.
+// ESTIMATOR HUB — Windows all phases (1-5).
 // Local-first: data lives on this machine only, in SQLite under %APPDATA%
 // (Phase 2; legacy localStorage imported once). Export/import JSON backup
 // retained. Starts empty. Nothing is emailed or submitted
@@ -10,13 +10,15 @@ import { checkForUpdates, installUpdate } from "./updater.js";
 import { changeOrderTotals, contractValue, sovTotals, jobCostTotals, scheduleSummary, submittalSummary } from "./project-math.js";
 
 const DB_KEY = "estimator-hub-db-v1";
+const P4 = window.Phase4 || null;
+const P5 = window.Phase5 || null;
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 const now = () => new Date().toISOString();
 const cad = (n) => new Intl.NumberFormat("en-CA", { style: "currency", currency: "CAD" }).format(Number(n) || 0);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 function emptyDb() {
-  return { version: 1, records: [], audit: [], settings: { company: "", aiMode: "none", aiProvider: "gemini", aiModel: "", ollamaUrl: "http://localhost:11434", ollamaModel: "" } };
+  return { version: 1, records: [], audit: [], settings: { company: "", logoDataUrl: "", aiMode: "none", aiProvider: "gemini", aiModel: "", ollamaUrl: "http://localhost:11434", ollamaModel: "", customEndpoint: "" } };
 }
 let db = emptyDb();
 let storageInfo = { mode: "browser", schemaVersion: null, dbPath: "" };
@@ -153,11 +155,122 @@ function localExtract(text) {
   return found;
 }
 
+// ---------- Phase 4/5 integration helpers ----------
+function downloadFile(name, content, mime = "text/plain") {
+  const blob = content instanceof Blob ? content : new Blob([content], { type: mime });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+function openPrint(html) {
+  const w = window.open("", "_blank");
+  if (!w) { downloadFile("estimator-hub-report.html", html, "text/html"); return; }
+  w.document.write(html); w.document.close(); w.focus();
+  setTimeout(() => { try { w.print(); } catch {} }, 400);
+}
+async function callAiVision(prompt, dataUrl) {
+  const s = db.settings;
+  if (s.aiMode === "ollama") {
+    const base64 = (dataUrl.split(",")[1] || "");
+    const res = await fetch(`${s.ollamaUrl.replace(/\/$/, "")}/api/generate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: s.ollamaModel || "llava", prompt, images: [base64], stream: false }),
+    });
+    if (!res.ok) throw new Error(`Ollama HTTP ${res.status} (vision model required, e.g. llava)`);
+    return (await res.json()).response || "";
+  }
+  if (s.aiMode !== "byo") throw new Error("Set AI mode to your own key or Ollama vision, or use copy-prompt.");
+  if (!inTauri()) throw new Error("Vision calls run in the desktop app so your key stays in Credential Manager. Use copy-prompt in browser preview.");
+  const mime = (dataUrl.match(/^data:([^;]+)/) || [])[1] || "image/png";
+  return tauriInvoke("ai_call_image", { provider: s.aiProvider, model: s.aiModel || "", prompt, mime, base64: dataUrl.split(",")[1] || "" });
+}
+function p4ctx(opp) {
+  return {
+    consentModal, callAi, callAiVision, copyPromptModal, tauriInvoke,
+    fileSave: inTauri() ? (name, base64) => tauriInvoke("file_save", { name: `${uid()}-${name}`, base64 }) : null,
+    onError: (e) => alert(e.message || String(e)),
+    rerender: render,
+    getPrefillInput: () => ({ opp, documents: [...forOpp("document", opp.id), ...forOpp("file", opp.id).filter((f) => f.data.text).map((f) => ({ data: { title: f.data.name, text: f.data.text } }))] }),
+    getAskInput: () => ({ opp, documents: forOpp("document", opp.id), takeoffLines: forOpp("takeoff_line", opp.id), estimateLines: forOpp("estimate_line", opp.id), quotes: forOpp("quote", opp.id) }),
+    getInput: () => ({ opp, documents: forOpp("document", opp.id), takeoffLines: forOpp("takeoff_line", opp.id),
+      estimateLines: forOpp("estimate_line", opp.id), quotes: forOpp("quote", opp.id),
+      standards: byKind("standard"), findings: forOpp("ai_finding", opp.id) }),
+    onFindings: (findings) => { for (const f of findings) addRecord("ai_finding", P4.prefillFindingRecordData(f), opp.id); render(); },
+    onAcceptFinding: (f) => {
+      const rec = db.records.find((r) => r.kind === "ai_finding" && r.data.label === f.label && r.data.value === f.value && r.data.status === "Pending review");
+      if (rec) updateRecord(rec, { status: "Accepted" });
+      // Apply known tender fields only, with the human click as approval.
+      const label = String(f.label || "").toLowerCase();
+      if (label.includes("closing") && /\d{4}-\d{2}-\d{2}/.test(f.value)) updateRecord(opp, { closing: f.value.match(/\d{4}-\d{2}-\d{2}/)[0] });
+      else if (label.includes("client")) updateRecord(opp, { client: f.value });
+      render();
+    },
+    onRejectFinding: (f) => {
+      const rec = db.records.find((r) => r.kind === "ai_finding" && r.data.label === f.label && r.data.value === f.value && r.data.status === "Pending review");
+      if (rec) updateRecord(rec, { status: "Rejected" }); render();
+    },
+    onAnswer: (data) => { addRecord("ai_finding", data, opp.id); render(); },
+    onAcceptLine: (line) => { addRecord("takeoff_line", { ...P4.takeoffLineRecordData(line), approved: true }, opp.id); render(); },
+    onRejectLine: () => render(),
+  };
+}
+function p5ctx(section) {
+  return { db, addRecord, updateRecord, deleteRecord, audit, render, rerender: render,
+    estimateTotals, sovTotals, jobCostTotals, changeOrderTotals,
+    download: downloadFile, openPrint, confirm: (m) => confirm(m), _p5Section: section };
+}
+function mountP5(container, section) {
+  if (!P5) { container.innerHTML = `<div class="empty">Phase 5 module failed to load.</div>`; return; }
+  const ctx = p5ctx(section);
+  container.innerHTML = P5.render.section(ctx, section);
+  P5.wire(container, ctx);
+}
+// Generic register (RFI/compliance/risk/addenda/procurement/field/punch/etc.)
+function registerTable(body, kind, scope, cols, addLabel, fields) {
+  const lines = scope.oppId ? forOpp(kind, scope.oppId) : scope.projectId ? forProject(kind, scope.projectId) : byKind(kind);
+  body.innerHTML = `<div class="row"><div class="spacer"></div><button class="primary" data-reg-add>${addLabel}</button></div>
+    ${lines.length ? `<table><tr>${cols.map((c) => `<th class="${c.num ? "num" : ""}">${c.label}</th>`).join("")}<th></th></tr>
+      ${lines.map((l) => `<tr>${cols.map((c) => `<td class="${c.num ? "num" : ""}">${esc(c.fmt ? c.fmt(l.data) : l.data[c.id] ?? "")}</td>`).join("")}
+      <td class="row"><button class="small" data-reg-edit="${l.id}">Edit</button>
+      <button class="small danger" data-reg-del="${l.id}">Delete</button></td></tr>`).join("")}</table>`
+      : `<div class="empty">Nothing here yet. Starts empty — your data only.</div>`}<div data-reg-extra></div>`;
+  const open = (existing) => formModal(existing ? "Edit" : addLabel,
+    fields.map((f) => ({ ...f, value: existing ? existing.data[f.id] : f.value })),
+    (v) => { if (existing) updateRecord(existing, v); else addRecord(kind, v, scope.oppId || null, scope.projectId || null); render(); });
+  body.querySelector("[data-reg-add]").onclick = () => open(null);
+  body.querySelectorAll("[data-reg-edit]").forEach((b) => b.onclick = () => open(db.records.find((r) => r.id === b.dataset.regEdit)));
+  body.querySelectorAll("[data-reg-del]").forEach((b) => b.onclick = () => { deleteRecord(db.records.find((r) => r.id === b.dataset.regDel)); render(); });
+  return lines;
+}
+const REGISTERS = {
+  rfi: { label: "RFIs", cols: [{ id: "title", label: "Question" }, { id: "number", label: "#" }, { id: "status", label: "Status" }, { id: "due", label: "Due" }, { id: "answer", label: "Answer" }],
+    fields: [{ id: "title", label: "Question *" }, { id: "number", label: "RFI #" }, { id: "status", label: "Status", type: "select", options: ["Draft", "Sent by you", "Answered", "Closed"] }, { id: "due", label: "Answer due", type: "date" }, { id: "answer", label: "Answer received", type: "textarea" }] },
+  compliance: { label: "Compliance", cols: [{ id: "title", label: "Requirement" }, { id: "status", label: "Status" }, { id: "evidence", label: "Evidence" }],
+    fields: [{ id: "title", label: "Requirement *" }, { id: "status", label: "Status", type: "select", options: ["Not checked", "Complies", "Deviation", "N/A"] }, { id: "evidence", label: "Evidence / clause" }] },
+  risk: { label: "Risks", cols: [{ id: "title", label: "Risk" }, { id: "likelihood", label: "Likelihood" }, { id: "impact", label: "Impact" }, { id: "mitigation", label: "Mitigation" }, { id: "status", label: "Status" }],
+    fields: [{ id: "title", label: "Risk *" }, { id: "likelihood", label: "Likelihood", type: "select", options: ["Low", "Medium", "High"] }, { id: "impact", label: "Impact", type: "select", options: ["Low", "Medium", "High"] }, { id: "mitigation", label: "Mitigation" }, { id: "status", label: "Status", type: "select", options: ["Open", "Mitigated", "Closed"] }] },
+  addendum: { label: "Addenda", cols: [{ id: "title", label: "Addendum" }, { id: "date", label: "Date" }, { id: "impact", label: "Impact" }, { id: "acknowledged", label: "Acknowledged" }],
+    fields: [{ id: "title", label: "Addendum *" }, { id: "date", label: "Date", type: "date" }, { id: "impact", label: "Impact on scope/price", type: "textarea" }, { id: "acknowledged", label: "Acknowledged in proposal", type: "select", options: ["No", "Yes"] }] },
+  procurement: { label: "Procurement / POs", cols: [{ id: "title", label: "Item" }, { id: "supplier", label: "Supplier" }, { id: "po", label: "PO #" }, { id: "amount", label: "Amount", num: true, fmt: (d) => cad(d.amount) }, { id: "eta", label: "ETA" }, { id: "status", label: "Status" }],
+    fields: [{ id: "title", label: "Item *" }, { id: "supplier", label: "Supplier" }, { id: "po", label: "PO #" }, { id: "amount", label: "Amount (CAD)", type: "number" }, { id: "eta", label: "ETA", type: "date" }, { id: "status", label: "Status", type: "select", options: ["To order", "Ordered", "Shipped", "Received", "Installed"] }] },
+  field_log: { label: "Field logs", cols: [{ id: "title", label: "Log" }, { id: "date", label: "Date" }, { id: "crew", label: "Crew" }, { id: "notes", label: "Work done" }],
+    fields: [{ id: "title", label: "Title *" }, { id: "date", label: "Date", type: "date" }, { id: "crew", label: "Crew on site" }, { id: "notes", label: "Work done / issues", type: "textarea" }] },
+  timecard: { label: "Timecards", cols: [{ id: "title", label: "Person" }, { id: "date", label: "Date" }, { id: "hours", label: "Hours", num: true }, { id: "task", label: "Task" }],
+    fields: [{ id: "title", label: "Person *" }, { id: "date", label: "Date", type: "date" }, { id: "hours", label: "Hours", type: "number" }, { id: "task", label: "Task / cost code" }] },
+  punch: { label: "Punch list", cols: [{ id: "title", label: "Item" }, { id: "location", label: "Location" }, { id: "owner", label: "Owner" }, { id: "due", label: "Due" }, { id: "status", label: "Status" }],
+    fields: [{ id: "title", label: "Deficiency *" }, { id: "location", label: "Location" }, { id: "owner", label: "Owner" }, { id: "due", label: "Due", type: "date" }, { id: "status", label: "Status", type: "select", options: ["Open", "Ready for review", "Closed"] }] },
+  closeout: { label: "Closeout", cols: [{ id: "title", label: "Item" }, { id: "status", label: "Status" }, { id: "date", label: "Date" }, { id: "notes", label: "Notes" }],
+    fields: [{ id: "title", label: "Closeout item *" }, { id: "status", label: "Status", type: "select", options: ["Pending", "Submitted", "Accepted", "N/A"] }, { id: "date", label: "Date", type: "date" }, { id: "notes", label: "Notes" }] },
+};
+function globalSearch(q) {
+  q = String(q || "").trim().toLowerCase(); if (!q) return [];
+  return db.records.filter((r) => JSON.stringify(r.data).toLowerCase().includes(q) || r.kind.includes(q)).slice(0, 50);
+}
+
 // ---------- UI ----------
-let view = { area: "today", oppId: null, step: 0, libTab: "suppliers", manageTab: "inbox", projectId: null, projTab: "overview" };
+let view = { area: "today", oppId: null, step: 0, libTab: "suppliers", manageTab: "inbox", projectId: null, projTab: "overview", regTab: "rfi", search: "" };
 const app = document.getElementById("app");
 const AREAS = [["today", "Today"], ["bids", "Bids"], ["projects", "Projects"], ["library", "Library"], ["manage", "Manage"]];
-const STEPS = ["Overview", "Bid Start", "Documents & review", "Takeoff", "Estimate", "Supplier quotes", "Standards check", "Proposal"];
+const STEPS = ["Overview", "Bid Start", "Documents & review", "Takeoff", "Estimate", "Supplier quotes", "Standards check", "Proposal", "Registers"];
 const BID_START = ["Read instructions to bidders", "Confirm closing date/time and delivery method", "List addenda received", "Scope split: supplied vs installed vs by others", "Site visit booked / attended", "Questions deadline noted", "Bonding / insurance requirements checked", "Supplier quote list built", "Subcontractor list built", "Schedule / lead-time risks noted", "Bid/no-bid decision recorded", "Estimate review meeting booked", "Proposal template ready"];
 
 function modal(html) {
@@ -238,6 +351,24 @@ function vToday(main, opps) {
         .map((o) => `<tr><td><a href="#" data-open="${o.id}" style="color:var(--accent2)">${esc(o.data.title)}</a></td><td>${esc(o.data.client || "")}</td><td>${esc(o.data.closing || "—")}</td><td><span class="badge">${esc(o.data.status || "Open")}</span></td></tr>`).join("")}</table>`
       : `<div class="empty">No bids yet. Create your first tender in Bids.</div>`}`;
   main.querySelectorAll("[data-open]").forEach((a) => a.onclick = (e) => { e.preventDefault(); view.area = "bids"; view.oppId = a.dataset.open; view.step = 0; render(); });
+  const extra = document.createElement("div"); main.appendChild(extra);
+  let alerts = [];
+  try { if (P5) alerts = P5.evaluateAutomations(db, new Date().toISOString().slice(0, 10)); } catch {}
+  const dueEquip = P5 ? P5.equipment.dueList(byKind("equipment"), new Date().toISOString().slice(0, 10)) : [];
+  extra.innerHTML = `<h2>Search everything</h2>
+    <div class="row"><input id="gsearch" placeholder="Search tenders, lines, quotes, projects…" value="${esc(view.search)}" style="max-width:420px">
+    <button id="gsearch-btn">Search</button></div><div id="gsearch-results"></div>
+    ${alerts.length ? `<h2>Automation alerts (local only — nothing sent)</h2>${alerts.map((a) => `<div class="notice">${esc(a.title || a.message || JSON.stringify(a))}</div>`).join("")}` : ""}
+    ${dueEquip.length ? `<h2>Equipment due</h2>${dueEquip.map((e) => `<div class="notice">${esc(e.name || e.title || "Equipment")} — ${esc(e.dueStatus || e.status || "due")}</div>`).join("")}` : ""}`;
+  const runSearch = () => {
+    view.search = extra.querySelector("#gsearch").value;
+    const hits = globalSearch(view.search);
+    extra.querySelector("#gsearch-results").innerHTML = hits.length
+      ? `<table><tr><th>Kind</th><th>Record</th><th>Status</th></tr>${hits.map((r) => `<tr><td>${esc(r.kind)}</td><td>${esc(r.title)}</td><td>${esc(r.status || "")}</td></tr>`).join("")}</table>`
+      : `<div class="empty">No matches.</div>`;
+  };
+  extra.querySelector("#gsearch-btn").onclick = runSearch;
+  extra.querySelector("#gsearch").onkeydown = (e) => { if (e.key === "Enter") runSearch(); };
 }
 
 function vBids(main, opps) {
@@ -256,6 +387,9 @@ function vBids(main, opps) {
       { id: "title", label: "Tender name *" }, { id: "client", label: "Client / GC" },
       { id: "closing", label: "Closing date", type: "date" },
       { id: "status", label: "Status", type: "select", options: ["Open", "Estimating", "Submitted", "Won", "Lost", "No-bid"] },
+      { id: "contact", label: "Client contact" }, { id: "source", label: "Source (invitation/portal/referral)" },
+      { id: "value", label: "Estimated value (CAD)", type: "number" },
+      { id: "winScore", label: "Bid/no-bid score 0-100 (your judgement)", type: "number" },
       { id: "notes", label: "Notes", type: "textarea" },
     ], (v) => { if (!v.title.trim()) return; const o = addRecord("opportunity", { ...v, bidStart: BID_START.map(() => false), markups: { contingencyPct: 0, overheadPct: 0, profitPct: 0, taxPct: 13 } }); view.oppId = o.id; view.step = 0; render(); });
     main.querySelectorAll("[data-open]").forEach((b) => b.onclick = () => { view.oppId = b.dataset.open; view.step = 0; render(); });
@@ -281,7 +415,7 @@ function vBids(main, opps) {
   main.querySelector("#back").onclick = () => { view.oppId = null; render(); };
   main.querySelectorAll("[data-step]").forEach((b) => b.onclick = () => { view.step = Number(b.dataset.step); render(); });
   const body = main.querySelector("#step-body");
-  [stepOverview, stepBidStart, stepDocuments, stepTakeoff, stepEstimate, stepQuotes, stepStandards, stepProposal][view.step](body, opp);
+  [stepOverview, stepBidStart, stepDocuments, stepTakeoff, stepEstimate, stepQuotes, stepStandards, stepProposal, stepRegisters][view.step](body, opp);
 }
 
 function stepOverview(body, opp) {
@@ -354,6 +488,45 @@ function stepDocuments(body, opp) {
     } catch (e) { alert("AI call failed: " + e.message + "\nCheck Manage → Settings → AI, or use copy-prompt."); }
     render();
   });
+  // Phase 4: uploads + PDF viewer, AI Prefill 7 passes, Ask AI, consistency
+  if (P4) {
+    const ctx = p4ctx(opp);
+    const files = forOpp("file", opp.id);
+    const p4div = document.createElement("div");
+    const prefillFindings = forOpp("ai_finding", opp.id).filter((f) => f.data.pass).map((f) => ({ ...f.data, status: f.data.status }));
+    const consistency = P4.consistencyCheck(ctx.getInput());
+    p4div.innerHTML = `<h2>Files & drawings</h2><div data-p4-up>${P4.uploadHtml({})}</div>
+      <div data-p4-files style="margin-top:12px">${P4.fileListHtml(files)}</div>
+      <h2>AI Prefill</h2><div data-p4-prefill>${P4.prefillHtml(prefillFindings)}</div>
+      <h2>Ask AI</h2><div data-p4-ask>${P4.askHtml()}</div>
+      <h2>Consistency check</h2><div data-p4-cons>${P4.consistencyHtml(consistency)}</div>`;
+    body.appendChild(p4div);
+    P4.wireUpload(p4div.querySelector("[data-p4-up]"), { ...ctx, onFile: (data) => {
+      addRecord("file", data, opp.id);
+      if (data.text) addRecord("document", { title: data.name, text: data.text }, opp.id);
+      render();
+    } }, {});
+    P4.wireFileList(p4div.querySelector("[data-p4-files]"), { ...ctx,
+      onViewFile: async (f) => {
+        let data = f.data;
+        if (!data.dataUrl && data.storedName && inTauri()) {
+          try { const res = await tauriInvoke("file_load", { storedName: data.storedName });
+            data = { ...data, dataUrl: `data:${data.mime || "application/octet-stream"};base64,${res.base64}` }; }
+          catch (e) { alert("Could not load file: " + e.message); return; }
+        }
+        const slot = p4div.querySelector(`[data-p4-file-slot="${f.id}"]`);
+        if (slot) { slot.innerHTML = P4.filePreviewHtml({ ...f, data }); P4.wirePdfViewer(slot, { ...f, data }, ctx); }
+      },
+      onDeleteFile: async (f) => {
+        if (!confirm(`Delete file "${f.data.name}"?`)) return;
+        if (f.data.storedName && inTauri()) { try { await tauriInvoke("file_delete", { storedName: f.data.storedName }); } catch {} }
+        deleteRecord(f); render();
+      },
+    }, files);
+    P4.wirePrefill(p4div.querySelector("[data-p4-prefill]"), ctx, prefillFindings);
+    P4.wireAsk(p4div.querySelector("[data-p4-ask]"), ctx);
+    P4.wireConsistency(p4div.querySelector("[data-p4-cons]"), ctx, consistency);
+  }
 }
 
 function linesTable(body, opp, kind, cols, addLabel, fields) {
@@ -362,19 +535,32 @@ function linesTable(body, opp, kind, cols, addLabel, fields) {
     ${lines.length ? `<table><tr>${cols.map((c) => `<th class="${c.num ? "num" : ""}">${c.label}</th>`).join("")}<th></th></tr>
       ${lines.map((l) => `<tr>${cols.map((c) => `<td class="${c.num ? "num" : ""}">${esc(c.fmt ? c.fmt(l.data) : l.data[c.id] ?? "")}</td>`).join("")}
         <td class="row">${kind === "estimate_line" ? `<button class="small" data-appr="${l.id}">${l.data.approved ? "Approved ✓" : "Approve"}</button>` : ""}
+        <button class="small" data-edit="${l.id}">Edit</button>
         <button class="small danger" data-del="${l.id}">Delete</button></td></tr>`).join("")}</table>`
       : `<div class="empty">Nothing here yet.</div>`}<div id="extra"></div>`;
   body.querySelector("#add-line").onclick = () => formModal(addLabel, fields, (v) => { addRecord(kind, v, opp.id); render(); });
+  body.querySelectorAll("[data-edit]").forEach((b) => b.onclick = () => {
+    const l = db.records.find((r) => r.id === b.dataset.edit);
+    formModal("Edit", fields.map((f) => ({ ...f, value: l.data[f.id] })), (v) => { updateRecord(l, v); render(); });
+  });
   body.querySelectorAll("[data-del]").forEach((b) => b.onclick = () => { deleteRecord(db.records.find((r) => r.id === b.dataset.del)); render(); });
   body.querySelectorAll("[data-appr]").forEach((b) => b.onclick = () => { const l = db.records.find((r) => r.id === b.dataset.appr); updateRecord(l, { approved: !l.data.approved }); render(); });
   return lines;
 }
 function stepTakeoff(body, opp) {
-  body.innerHTML = `<h2 style="margin-top:0">Takeoff</h2><p class="muted">Quantities you measured. Draft AI quantities would land in the review queue and stay out of totals until you approve them (AI takeoff from drawings is a Phase 2 gap — see README).</p><div id="t"></div>`;
+  body.innerHTML = `<h2 style="margin-top:0">Takeoff</h2><p class="muted">Quantities you measured. AI draft quantities stay out of totals until you accept each line.</p><div id="t"></div>`;
   linesTable(body.querySelector("#t"), opp, "takeoff_line",
     [{ id: "item", label: "Item" }, { id: "qty", label: "Qty", num: true }, { id: "unit", label: "Unit" }, { id: "source", label: "Source sheet" }, { id: "notes", label: "Notes" }],
     "+ Add takeoff line",
     [{ id: "item", label: "Item *" }, { id: "qty", label: "Quantity", type: "number" }, { id: "unit", label: "Unit (EA/LF/SF)", value: "EA" }, { id: "source", label: "Source sheet" }, { id: "notes", label: "Notes" }]);
+  if (P4) {
+    const d = document.createElement("div");
+    d.innerHTML = `<h2>AI takeoff from drawing/photo</h2><div data-p4-takeoff>${P4.takeoffHtml()}</div>
+      <p class="muted">Draft quantities only — accept each line yourself. Nothing enters totals automatically.
+      Adjust in plain language: use Ask AI / copy-prompt, or edit lines directly.</p>`;
+    body.appendChild(d);
+    P4.wireTakeoff(d.querySelector("[data-p4-takeoff]"), p4ctx(opp));
+  }
 }
 function stepEstimate(body, opp) {
   body.innerHTML = `<h2 style="margin-top:0">Estimate</h2><p class="muted">Only <b>approved</b> lines count in totals and the proposal.</p><div id="t"></div>`;
@@ -405,6 +591,40 @@ function stepEstimate(body, opp) {
     const next = {}; for (const id of ["contingencyPct", "overheadPct", "profitPct", "taxPct"]) next[id] = Number(body.querySelector(`#mk-${id}`).value) || 0;
     updateRecord(opp, { markups: next }); render();
   };
+  const ex = document.createElement("div");
+  const assemblies = byKind("assembly");
+  const scenarios = forOpp("estimate_scenario", opp.id);
+  const alternates = forOpp("alternate", opp.id);
+  const history = forOpp("estimate_snapshot", opp.id);
+  ex.innerHTML = `<h2>Assemblies (Div 06/11/12 — your library)</h2>
+    <div class="row"><button id="add-assembly">+ Add assembly to library</button>
+    ${assemblies.map((a) => `<button class="small" data-asm="${a.id}">Insert: ${esc(a.data.title)} (${cad(a.data.unitCost)}/${esc(a.data.unit || "EA")})</button>`).join("")}</div>
+    <h2>Scenarios & alternates / VE</h2><div data-scen></div><div data-alt style="margin-top:12px"></div>
+    <h2>Estimate history</h2>
+    <div class="row"><button id="snap">Snapshot current approved total</button>
+    <button id="est-csv">Export estimate CSV</button></div>
+    ${history.length ? `<table><tr><th>When</th><th>Total</th><th>Note</th></tr>${history.map((h) => `<tr><td>${esc(h.data.date)}</td><td class="num">${cad(h.data.total)}</td><td>${esc(h.data.note || "")}</td></tr>`).join("")}</table>` : `<div class="empty">No snapshots yet.</div>`}`;
+  body.appendChild(ex);
+  ex.querySelector("#add-assembly").onclick = () => formModal("Add assembly", [
+    { id: "title", label: "Assembly name *" }, { id: "division", label: "Division (06/11/12)" },
+    { id: "unit", label: "Unit", value: "LF" }, { id: "unitCost", label: "Unit cost (CAD) — your price", type: "number" },
+    { id: "notes", label: "Build-up notes", type: "textarea" },
+  ], (v) => { addRecord("assembly", v); render(); });
+  ex.querySelectorAll("[data-asm]").forEach((b) => b.onclick = () => {
+    const a = db.records.find((r) => r.id === b.dataset.asm);
+    formModal(`Insert ${a.data.title}`, [{ id: "qty", label: "Quantity", type: "number", value: 1 }],
+      (v) => { addRecord("estimate_line", { item: a.data.title, qty: v.qty, unit: a.data.unit, unitCost: a.data.unitCost, wastePct: 0, approved: false }, opp.id); render(); });
+  });
+  registerTable(ex.querySelector("[data-scen]"), "estimate_scenario", { oppId: opp.id },
+    [{ id: "title", label: "Scenario" }, { id: "markupDelta", label: "Markup Δ%", num: true }, { id: "total", label: "Scenario total", num: true, fmt: (d) => cad(estimateTotals(approved, { ...mk, profitPct: (mk.profitPct || 0) + (Number(d.markupDelta) || 0) }).total) }, { id: "notes", label: "Notes" }],
+    "+ Add scenario",
+    [{ id: "title", label: "Scenario name *" }, { id: "markupDelta", label: "Profit markup delta %", type: "number", value: 0 }, { id: "notes", label: "Notes" }]);
+  registerTable(ex.querySelector("[data-alt]"), "alternate", { oppId: opp.id },
+    [{ id: "title", label: "Alternate / VE" }, { id: "amount", label: "Add/(deduct)", num: true, fmt: (d) => cad(d.amount) }, { id: "status", label: "Status" }],
+    "+ Add alternate",
+    [{ id: "title", label: "Alternate *" }, { id: "amount", label: "Amount CAD (negative = deduct)", type: "number" }, { id: "status", label: "Status", type: "select", options: ["Offered", "Accepted", "Rejected"] }]);
+  ex.querySelector("#snap").onclick = () => { addRecord("estimate_snapshot", { title: "Snapshot", date: new Date().toISOString().slice(0, 10), total: t.total, note: `${approved.length} approved lines` }, opp.id); render(); };
+  ex.querySelector("#est-csv").onclick = () => { if (P5) downloadFile("estimate.csv", P5.csv.estimateLines({ db, opp_id: opp.id }), "text/csv"); };
 }
 function stepQuotes(body, opp) {
   body.innerHTML = `<h2 style="margin-top:0">Supplier quotes</h2><p class="muted">Quotes you received. Scope-check against takeoff/specs via copy-prompt or your AI — deviations land as draft findings with RFI questions, never sent automatically.</p><div id="t"></div>`;
@@ -423,6 +643,24 @@ function stepQuotes(body, opp) {
       copyPromptModal(prompt, (answer) => { addRecord("ai_finding", { title: `Quote scope check — ${q.data.supplier}`, status: "Pending review", source: "Copy-prompt", body: answer }, opp.id); view.step = 2; render(); });
     });
   }
+  const lev = document.createElement("div");
+  const sorted = [...quotes].sort((a, b) => (Number(a.data.amount) || 0) - (Number(b.data.amount) || 0));
+  lev.innerHTML = `<h2>Quote leveling</h2>
+    ${sorted.length ? `<table><tr><th>Supplier</th><th>Scope</th><th class="num">Amount</th><th class="num">Δ vs low</th><th>Valid until</th><th>Award</th></tr>
+      ${sorted.map((q, i) => `<tr><td>${esc(q.data.supplier)}${i === 0 ? ' <span class="badge ok">low</span>' : ""}</td><td>${esc(q.data.scope || "")}</td>
+      <td class="num">${cad(q.data.amount)}</td><td class="num">${i === 0 ? "—" : cad((Number(q.data.amount) || 0) - (Number(sorted[0].data.amount) || 0))}</td>
+      <td>${esc(q.data.validUntil || "")}</td>
+      <td><button class="small" data-award-quote="${q.id}">${q.data.awarded ? "Awarded ✓" : "Award"}</button></td></tr>`).join("")}</table>
+      <p class="muted">Awarding is your decision recorded locally — nothing is sent to suppliers. Awarded quote can be inserted into the estimate from Estimate.</p>`
+      : `<div class="empty">Add quotes to level them.</div>`}`;
+  body.appendChild(lev);
+  lev.querySelectorAll("[data-award-quote]").forEach((b) => b.onclick = () => {
+    for (const q of quotes) if (q.data.awarded && q.id !== b.dataset.awardQuote) updateRecord(q, { awarded: false });
+    const q = db.records.find((r) => r.id === b.dataset.awardQuote);
+    updateRecord(q, { awarded: !q.data.awarded });
+    if (q.data.awarded) addRecord("estimate_line", { item: `Supplier quote — ${q.data.supplier}: ${q.data.scope || ""}`, qty: 1, unit: "LS", unitCost: q.data.amount, wastePct: 0, approved: false }, opp.id);
+    render();
+  });
 }
 function stepStandards(body, opp) {
   const refs = byKind("standard");
@@ -449,13 +687,59 @@ function stepProposal(body, opp) {
     <p class="muted">Built only from approved estimate lines. Review exclusions/terms yourself — nothing is emailed or submitted automatically.</p>
     <pre>${esc(text)}</pre>
     <div class="row"><button id="copy-prop">Copy proposal text</button>
-    <button id="coverage">Coverage check (copy-prompt)</button></div>`;
+    <button id="coverage">Coverage check (copy-prompt)</button>
+    <button id="print-prop">Print / PDF proposal</button>
+    <button id="save-version">Save proposal version</button></div>
+    <div data-prop-extra></div>`;
   body.querySelector("#copy-prop").onclick = () => navigator.clipboard?.writeText(text);
   body.querySelector("#coverage").onclick = () => {
     const docs = forOpp("document", opp.id).map((d) => `## ${d.data.title}\n${(d.data.text || "").slice(0, 4000)}`).join("\n\n");
     const prompt = `Compare this draft proposal against the tender documents. List coverage gaps, missing scope, and risks with evidence lines.\n\nPROPOSAL:\n${text}\n\nDOCUMENTS:\n${docs || "(no documents pasted)"}`;
     copyPromptModal(prompt, (answer) => { addRecord("ai_finding", { title: "Proposal coverage check", status: "Pending review", source: "Copy-prompt", body: answer }, opp.id); view.step = 2; render(); });
   };
+  const versions = forOpp("proposal_version", opp.id);
+  const templates = byKind("template");
+  const px = body.querySelector("[data-prop-extra]");
+  px.innerHTML = `<h2>Proposal studio</h2>
+    ${db.settings.logoDataUrl ? `<div>${P4 ? P4.logoHtml({ dataUrl: db.settings.logoDataUrl }) : ""}</div>` : `<p class="muted">No logo yet — upload in Manage → Settings.</p>`}
+    <div class="row"><label style="margin:0">Apply template
+      <select id="prop-template" style="width:auto"><option value="">— choose —</option>
+      ${templates.map((tp) => `<option value="${tp.id}">${esc(tp.data.name || tp.data.title)}</option>`).join("")}</select></label>
+      <button id="apply-template">Render template</button></div>
+    <div id="template-out"></div>
+    <h3>Versions</h3>
+    ${versions.length ? `<table><tr><th>Version</th><th>Date</th><th class="num">Total</th></tr>
+      ${versions.map((v, i) => `<tr><td>v${i + 1}</td><td>${esc(v.data.date)}</td><td class="num">${cad(v.data.total)}</td></tr>`).join("")}</table>`
+      : `<div class="empty">No saved versions yet.</div>`}
+    <p class="muted">Coverage matrix: run Coverage check above; gaps land in Documents & review as draft findings.
+    Appendices: attach bid documents/RFI answers from Registers when you send — nothing is sent automatically.</p>`;
+  body.querySelector("#print-prop").onclick = () => {
+    if (P5) openPrint(P5.reports.proposal({ db, opp_id: opp.id, estimateTotals }));
+    else openPrint(`<pre>${esc(text)}</pre>`);
+  };
+  body.querySelector("#save-version").onclick = () => {
+    addRecord("proposal_version", { title: `Proposal ${versions.length + 1}`, date: new Date().toISOString().slice(0, 10), total: t.total, text }, opp.id); render();
+  };
+  px.querySelector("#apply-template").onclick = () => {
+    const tp = templates.find((x) => x.id === px.querySelector("#prop-template").value);
+    if (!tp || !P5) return;
+    const vars = P5.templates.varsForOpp ? P5.templates.varsForOpp(db, opp.id) : {};
+    const rendered = P5.renderTemplate(tp.data.body || "", { ...vars, company, tender: opp.data.title, client: opp.data.client || "", total: cad(t.total) });
+    px.querySelector("#template-out").innerHTML = `<pre>${esc(rendered)}</pre>
+      <div class="row"><button id="copy-rendered">Copy rendered</button></div>`;
+    px.querySelector("#copy-rendered").onclick = () => navigator.clipboard?.writeText(rendered);
+  };
+}
+
+function stepRegisters(body, opp) {
+  const tabs = Object.keys(REGISTERS);
+  body.innerHTML = `<h2 style="margin-top:0">Registers</h2>
+    <p class="muted">RFIs are drafts/records only — you send them yourself. Nothing is emailed automatically.</p>
+    <div class="tabs">${tabs.slice(0, 4).map((k) => `<button class="tab ${view.regTab === k ? "active" : ""}" data-reg="${k}">${REGISTERS[k].label}</button>`).join("")}</div>
+    <div data-reg-body></div>`;
+  body.querySelectorAll("[data-reg]").forEach((b) => b.onclick = () => { view.regTab = b.dataset.reg; render(); });
+  const def = REGISTERS[view.regTab] || REGISTERS.rfi;
+  registerTable(body.querySelector("[data-reg-body]"), view.regTab, { oppId: opp.id }, def.cols, `+ Add ${def.label}`, def.fields);
 }
 
 function vProjects(main) {
@@ -493,7 +777,9 @@ function vProjects(main) {
 }
 
 const PROJ_TABS = [["overview", "Overview"], ["schedule", "Schedule"], ["submittals", "Submittals"],
-  ["cos", "Change Orders"], ["billing", "Billing / SOV"], ["jobcost", "Job Cost"], ["safety", "Safety"]];
+  ["cos", "Change Orders"], ["billing", "Billing / SOV"], ["jobcost", "Job Cost"], ["safety", "Safety"],
+  ["procurement", "Procurement"], ["field_log", "Field Logs"], ["timecard", "Timecards"],
+  ["punch", "Punch List"], ["closeout", "Closeout"], ["reports", "Reports"]];
 
 function vProjectDetail(main, proj) {
   const cos = forProject("change_order", proj.id);
@@ -507,8 +793,23 @@ function vProjectDetail(main, proj) {
   main.querySelector("#back-proj").onclick = () => { view.projectId = null; render(); };
   main.querySelectorAll("[data-ptab]").forEach((b) => b.onclick = () => { view.projTab = b.dataset.ptab; render(); });
   const body = main.querySelector("#proj-body");
-  ({ overview: projOverview, schedule: projSchedule, submittals: projSubmittals, cos: projCOs,
-     billing: projBilling, jobcost: projJobCost, safety: projSafety })[view.projTab](body, proj);
+  const projFns = { overview: projOverview, schedule: projSchedule, submittals: projSubmittals, cos: projCOs,
+     billing: projBilling, jobcost: projJobCost, safety: projSafety };
+  if (projFns[view.projTab]) projFns[view.projTab](body, proj);
+  else if (view.projTab === "reports") {
+    body.innerHTML = `<h2 style="margin-top:0">Project reports</h2>
+      <div class="row"><button id="rep-status">Print project status</button>
+      <button id="rep-jc">Job cost CSV</button><button id="rep-sch">Schedule CSV</button></div>
+      <p class="muted">WIP: billed ${cad(sovTotals(forProject("sov_line", proj.id), proj.data.holdbackPct ?? 10).earned)}
+      of contract ${cad(contractValue(proj, cos))}. Draft figures — review before use.</p>`;
+    body.querySelector("#rep-status").onclick = () => { if (P5) openPrint(P5.reports.projectStatus({ db, project_id: proj.id, sovTotals, jobCostTotals, changeOrderTotals })); };
+    body.querySelector("#rep-jc").onclick = () => { if (P5) downloadFile("job-cost.csv", P5.csv.jobCost({ db, project_id: proj.id }), "text/csv"); };
+    body.querySelector("#rep-sch").onclick = () => { if (P5) downloadFile("schedule.csv", P5.csv.schedule({ db, project_id: proj.id }), "text/csv"); };
+  } else {
+    const def = REGISTERS[view.projTab];
+    body.innerHTML = `<h2 style="margin-top:0">${def.label}</h2><div data-reg-body></div>`;
+    registerTable(body.querySelector("[data-reg-body]"), view.projTab, { projectId: proj.id }, def.cols, `+ Add ${def.label}`, def.fields);
+  }
 }
 
 // Generic project-record table (same pattern as bid lines).
@@ -684,30 +985,46 @@ const LIB = [["suppliers", "Suppliers", "supplier", [{ id: "name", label: "Name 
   ["rates", "Rates", "rate", [{ id: "name", label: "Rate name *" }, { id: "unit", label: "Unit", value: "EA" }, { id: "amount", label: "Amount (CAD) — your rate, never pre-filled", type: "number" }]],
   ["standards", "Standards references", "standard", [{ id: "title", label: "Standard (e.g. AWMAC/NAAWS) *" }, { id: "notes", label: "What to check" }]],
   ["certs", "Certifications", "certification", [{ id: "title", label: "Certification *" }, { id: "expiry", label: "Expiry", type: "date" }]],
-  ["templates", "Templates", "template", [{ id: "title", label: "Template name *" }, { id: "notes", label: "Notes", type: "textarea" }]]];
+  ["templates", "Templates", "template", [{ id: "title", label: "Template name *" }, { id: "notes", label: "Notes", type: "textarea" }]],
+  ["equipment", "Equipment", "equipment", []],
+  ["intake", "Intake forms", "intake_form", []]];
 function vLibrary(main) {
   const [tabId, label, kind, fields] = LIB.find((l) => l[0] === view.libTab) || LIB[0];
+  if (tabId === "equipment" || tabId === "intake" || tabId === "templates") {
+    main.innerHTML = `<h1>Library</h1><p class="sub">Your own references. Starts empty.</p>
+      <div class="tabs">${LIB.map(([id, l]) => `<button class="tab ${tabId === id ? "active" : ""}" data-lib="${id}">${l}</button>`).join("")}</div>
+      <div data-p5-lib></div>`;
+    main.querySelectorAll("[data-lib]").forEach((b) => b.onclick = () => { view.libTab = b.dataset.lib; render(); });
+    mountP5(main.querySelector("[data-p5-lib]"), tabId === "intake" ? "intake" : tabId);
+    return;
+  }
   const items = byKind(kind);
   main.innerHTML = `<h1>Library</h1><p class="sub">Your own references. Starts empty — no invented suppliers, products or rates.</p>
     <div class="tabs">${LIB.map(([id, l]) => `<button class="tab ${tabId === id ? "active" : ""}" data-lib="${id}">${l}</button>`).join("")}</div>
     <div class="row"><h2 style="margin:0">${label}</h2><div class="spacer"></div><button class="primary" id="add-lib">+ Add</button></div>
     ${items.length ? `<table>${items.map((r) => `<tr><td><b>${esc(r.title)}</b></td>
       <td class="muted">${esc(Object.entries(r.data).filter(([k]) => !["title", "name"].includes(k)).map(([k, v]) => `${k}: ${v}`).join(" · "))}</td>
-      <td><button class="small danger" data-del="${r.id}">Delete</button></td></tr>`).join("")}</table>`
+      <td class="row"><button class="small" data-edit-lib="${r.id}">Edit</button><button class="small danger" data-del="${r.id}">Delete</button></td></tr>`).join("")}</table>`
       : `<div class="empty">Empty. Add your first ${label.toLowerCase()} entry.</div>`}`;
   main.querySelectorAll("[data-lib]").forEach((b) => b.onclick = () => { view.libTab = b.dataset.lib; render(); });
   main.querySelector("#add-lib").onclick = () => formModal(`Add — ${label}`, fields, (v) => { addRecord(kind, v); render(); });
   main.querySelectorAll("[data-del]").forEach((b) => b.onclick = () => { deleteRecord(db.records.find((r) => r.id === b.dataset.del)); render(); });
+  main.querySelectorAll("[data-edit-lib]").forEach((b) => b.onclick = () => {
+    const r = db.records.find((x) => x.id === b.dataset.editLib);
+    formModal(`Edit — ${label}`, fields.map((f) => ({ ...f, value: r.data[f.id] })), (v) => { updateRecord(r, v); render(); });
+  });
 }
 
 function vManage(main) {
-  const tabs = [["inbox", "Inbox & alerts"], ["settings", "Settings & AI"], ["data", "Data & backup"], ["audit", "Audit"]];
+  const tabs = [["inbox", "Inbox & alerts"], ["automations", "Automations"], ["reports", "Reports"], ["intake", "Intake"], ["import", "Bulk import"], ["settings", "Settings & AI"], ["data", "Data & backup"], ["audit", "Audit"]];
   main.innerHTML = `<h1>Manage</h1><p class="sub">Alerts, settings, backup and audit trail.</p>
     <div class="tabs">${tabs.map(([id, l]) => `<button class="tab ${view.manageTab === id ? "active" : ""}" data-m="${id}">${l}</button>`).join("")}</div>
     <div id="m-body"></div>`;
   main.querySelectorAll("[data-m]").forEach((b) => b.onclick = () => { view.manageTab = b.dataset.m; render(); });
   const body = main.querySelector("#m-body");
-  if (view.manageTab === "inbox") {
+  if (["automations", "reports", "intake", "import"].includes(view.manageTab)) {
+    mountP5(body, view.manageTab);
+  } else if (view.manageTab === "inbox") {
     const soon = byKind("opportunity").filter((o) => o.data.closing && !["Won", "Lost", "No-bid"].includes(o.data.status));
     const pending = byKind("ai_finding").filter((f) => f.data.status === "Pending review");
     body.innerHTML = `${pending.length ? `<div class="notice">${pending.length} draft finding(s) awaiting review in Documents & review.</div>` : ""}
@@ -756,6 +1073,8 @@ function vManage(main) {
     const s = db.settings;
     body.innerHTML = `<div class="card"><h3>Company</h3>
       <label>Company name (proposal header)</label><input id="set-company" value="${esc(s.company)}">
+      <div data-logo-up style="margin-top:12px"></div>
+      ${s.logoDataUrl ? `<div style="margin-top:8px">${P4 ? P4.logoHtml({ dataUrl: s.logoDataUrl }) : ""} <button class="small danger" id="logo-remove">Remove logo</button></div>` : ""}
       <h3 style="margin-top:22px">AI connection — Free License</h3>
       <p class="muted">Default is <b>No AI</b> and everything works manually. If you enable AI, it uses <b>your own key and your own account</b> —
       the cost, if any, is yours. Your key is stored only in the Windows Credential Manager on this machine,
@@ -764,7 +1083,7 @@ function vManage(main) {
         ${[["none", "No AI (free, manual)"], ["byo", "My own API key"], ["ollama", "Ollama local (free, offline)"], ["copy", "Copy-prompt only"]]
           .map(([v, l]) => `<option value="${v}" ${s.aiMode === v ? "selected" : ""}>${l}</option>`).join("")}</select>
       <label>Provider (own key)</label><select id="set-provider">
-        ${[["gemini", "Google Gemini (has a free tier)"], ["openai", "OpenAI"], ["anthropic", "Anthropic Claude"]]
+        ${[["gemini", "Google Gemini (has a free tier)"], ["openai", "OpenAI"], ["anthropic", "Anthropic Claude"], ["openrouter", "OpenRouter (your key)"]]
           .map(([v, l]) => `<option value="${v}" ${s.aiProvider === v ? "selected" : ""}>${l}</option>`).join("")}</select>
       <label>Model (blank = default)</label><input id="set-model" value="${esc(s.aiModel)}">
       <label>API key <span class="muted" id="key-status"></span></label>
@@ -773,6 +1092,9 @@ function vManage(main) {
       <button id="key-test">Test connection</button></div>
       <label>Ollama URL</label><input id="set-ollama-url" value="${esc(s.ollamaUrl)}">
       <label>Ollama model</label><input id="set-ollama-model" value="${esc(s.ollamaModel)}" placeholder="llama3.1">
+      <label>Custom OpenAI-compatible endpoint (optional, your server)</label>
+      <input id="set-custom-endpoint" value="${esc(s.customEndpoint || "")}" placeholder="https://your-server.example/v1">
+      <p class="muted">Custom endpoint uses your saved key for provider "openrouter"/custom in the desktop app. Leave blank unless you run your own gateway.</p>
       <div class="row" style="margin-top:18px"><button class="primary" id="set-save">Save settings</button></div>
       <p class="muted" id="set-msg"></p></div>`;
     const msg = body.querySelector("#set-msg");
@@ -781,12 +1103,21 @@ function vManage(main) {
       body.querySelector("#key-status").textContent = has ? "— a key is saved on this machine ✓" : "— no key saved";
     };
     refreshKeyStatus();
+    if (P4) {
+      const up = body.querySelector("[data-logo-up]");
+      up.innerHTML = P4.uploadHtml({ logo: true, title: "Company logo", hint: "PNG/JPG, stays on this machine, used on proposals." });
+      P4.wireUpload(up, { onFile: (data) => { db.settings.logoDataUrl = data.dataUrl || ""; audit("settings", "Logo updated"); save(); render(); },
+        onError: (e) => alert(e.message) }, { logo: true });
+      const rm = body.querySelector("#logo-remove");
+      if (rm) rm.onclick = () => { db.settings.logoDataUrl = ""; save(); render(); };
+    }
     body.querySelector("#set-provider").onchange = refreshKeyStatus;
     body.querySelector("#set-save").onclick = () => {
       db.settings = { ...db.settings, company: body.querySelector("#set-company").value,
         aiMode: body.querySelector("#set-mode").value, aiProvider: body.querySelector("#set-provider").value,
         aiModel: body.querySelector("#set-model").value, ollamaUrl: body.querySelector("#set-ollama-url").value,
-        ollamaModel: body.querySelector("#set-ollama-model").value };
+        ollamaModel: body.querySelector("#set-ollama-model").value,
+        customEndpoint: body.querySelector("#set-custom-endpoint").value };
       audit("settings", "Settings updated"); save(); msg.textContent = "Settings saved.";
     };
     body.querySelector("#key-save").onclick = async () => {
