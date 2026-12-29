@@ -1,6 +1,6 @@
 {
   "name": "estimator-hub",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "ESTIMATOR HUB - Windows 11 desktop app (Tauri 2). Casework/millwork estimating, local-first.",
