@@ -1,0 +1,59 @@
+name: Release Windows
+
+# Build do instalador Windows roda AQUI (runner windows-latest),
+# nao na VM Linux. Publica instalador NSIS + pacote de update assinado
+# + latest.json no GitHub Releases.
+# Nada roda sem tag de versao criada manualmente (v*.*.*).
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Instalar dependencias JS
+        run: npm install
+
+      - name: Build + release (Tauri Action)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Chave privada do ATUALIZADOR (minisign). Gerada uma unica vez,
+          # guardada so nos segredos do GitHub + copia segura com o dono.
+          # Perder esta chave = usuarios nao auto-atualizam mais.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Assinatura de codigo Windows (Azure Artifact Signing) entra aqui
+          # na Fase 4, se/quando o dono aprovar o custo. Sem isso, o
+          # instalador sai sem assinatura e o SmartScreen mostra aviso.
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "ESTIMATOR HUB ${{ github.ref_name }}"
+          releaseBody: "Veja as notas da versao. Atualizacao automatica disponivel dentro do app."
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: true
+          updaterJsonPreferNsis: true
+          args: --target x86_64-pc-windows-msvc
