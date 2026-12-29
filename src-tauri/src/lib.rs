@@ -89,6 +89,59 @@ fn ai_call(provider: String, model: String, prompt: String) -> Result<String, St
     }
 }
 
+
+/// Vision AI call (drawing/photo takeoff) with the user's own key. Image is
+/// base64 from the webview; consent is handled in the frontend before this
+/// is invoked. Results are drafts for human review, never auto-applied.
+#[tauri::command]
+fn ai_call_image(provider: String, model: String, prompt: String, mime: String, base64: String) -> Result<String, String> {
+    let key = entry(&provider)?.get_password().map_err(|_| {
+        "No API key saved for this provider. Add yours in Manage > Settings > AI.".to_string()
+    })?;
+    match provider.as_str() {
+        "gemini" => {
+            let model = if model.is_empty() { "gemini-2.0-flash" } else { &model };
+            let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}");
+            let v = post_json(&url, &[], &json!({"contents":[{"parts":[{"text":prompt},{"inline_data":{"mime_type":mime,"data":base64}}]}]}))?;
+            Ok(v["candidates"][0]["content"]["parts"].as_array()
+                .map(|parts| parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(""))
+                .unwrap_or_default())
+        }
+        "anthropic" => {
+            let model = if model.is_empty() { "claude-sonnet-4-5" } else { &model };
+            let v = post_json("https://api.anthropic.com/v1/messages",
+                &[("x-api-key", key), ("anthropic-version", "2023-06-01".into())],
+                &json!({"model":model,"max_tokens":4096,"messages":[{"role":"user","content":[
+                    {"type":"image","source":{"type":"base64","media_type":mime,"data":base64}},
+                    {"type":"text","text":prompt}]}]}))?;
+            Ok(v["content"].as_array()
+                .map(|parts| parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(""))
+                .unwrap_or_default())
+        }
+        "openai" => {
+            let model = if model.is_empty() { "gpt-4o-mini" } else { &model };
+            let data_url = format!("data:{mime};base64,{base64}");
+            let v = post_json("https://api.openai.com/v1/chat/completions",
+                &[("Authorization", format!("Bearer {key}"))],
+                &json!({"model":model,"messages":[{"role":"user","content":[
+                    {"type":"text","text":prompt},
+                    {"type":"image_url","image_url":{"url":data_url}}]}]}))?;
+            Ok(v["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string())
+        }
+        "openrouter" => {
+            let model = if model.is_empty() { "openai/gpt-4o-mini" } else { &model };
+            let data_url = format!("data:{mime};base64,{base64}");
+            let v = post_json("https://openrouter.ai/api/v1/chat/completions",
+                &[("Authorization", format!("Bearer {key}"))],
+                &json!({"model":model,"messages":[{"role":"user","content":[
+                    {"type":"text","text":prompt},
+                    {"type":"image_url","image_url":{"url":data_url}}]}]}))?;
+            Ok(v["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string())
+        }
+        other => Err(format!("Unknown provider: {other}")),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -99,6 +152,10 @@ pub fn run() {
             ai_key_status,
             ai_key_remove,
             ai_call,
+            ai_call_image,
+            db::file_save,
+            db::file_load,
+            db::file_delete,
             db::db_load,
             db::db_save,
             db::db_info
