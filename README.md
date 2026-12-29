@@ -18,8 +18,8 @@ instala por cima sem duplicar e sem tocar nos dados do usuario.
   Credential Manager, ou Ollama local, ou copy-prompt. Nenhuma chave embutida,
   ninguem gasta tokens de outra pessoa. Ver `docs/IA.md`.
 
-## Estado (Fase 1, 29/12/2026)
-Nucleo funcional portado: 5 areas (Today/Bids/Projects/Library/Manage),
+## Estado (Fases 1-3, 29/12/2026)
+**Fase 1:** nucleo funcional — 5 areas (Today/Bids/Projects/Library/Manage),
 stepper de 8 passos do tender, takeoff, estimate com markups (so linhas
 aprovadas contam), supplier quotes + scope-check copy-prompt, standards
 check, proposal draft, documentos com extracao local offline + analise IA
@@ -27,18 +27,31 @@ check, proposal draft, documentos com extracao local offline + analise IA
 configuracoes de IA com chave no Credential Manager e chamadas diretas
 (Gemini/OpenAI/Anthropic/Ollama). Comeca vazio, sem dados inventados.
 
-Dados: camada local interina (localStorage no WebView) + backup JSON.
-Migracao para SQLite + pasta de arquivos em %APPDATA% e o proximo bloco
-antes do release 1.0.
+**Fase 2 — dados locais robustos:** SQLite (rusqlite bundled) em
+`%APPDATA%/com.estimatorhub.app/estimator-hub.db`, separado do programa —
+atualizar nunca toca dados. Schema versionado (`meta.schema_version`, atual
+v2) com migracoes transacionais e **backup automatico do arquivo antes de
+qualquer migracao** (`backups/`). Importacao unica dos dados da Fase 1
+(localStorage) na primeira abertura. Export/import JSON mantido (chaves de
+IA nunca incluidas). Salvamento transacional (replace completo numa
+transacao). Pastas `files/` e `backups/` criadas no app-data.
+
+**Fase 3 — execucao de projeto (aba Projects > projeto):** Overview com
+KPIs, Schedule, Submittals, Change Orders (so aprovados mudam o valor do
+contrato), Billing/SOV com holdback % (earned, holdback, net, current due,
+balance to finish), Job Cost (budget/committed/actual/variance por
+categoria) e Safety (inspecoes/toolbox/incidentes/acoes). Matematica
+deterministica em `src/project-math.js`, testada em
+`tests/project-math.test.mjs`. Tudo comeca vazio; nada e enviado
+automaticamente.
 
 ### Gaps honestos vs plataforma web
-- Schedule/submittals/change orders, billing/SOV/holdback/job cost,
-  safety & equipment: nao portados (Projects = titulo/cliente/status/budget)
-- AI takeoff a partir de desenhos/PDF (viewer pdfjs), AI Prefill em 7 passes,
-  consistency check, Ask AI sobre documentos: nao portados; analise de
-  documento, scope-check e coverage-check existem via IA direta/copy-prompt
-- Upload de arquivos/logo (blobs): substituido por colar texto do documento
-- Automacoes/inbox avancado, relatorios, template editor, intake forms: nao portados
+- **Fase 4:** AI takeoff a partir de desenhos, PDF viewer, AI Prefill em 7
+  passes, consistency check, Ask AI sobre documentos, upload de
+  arquivos/logo (hoje: colar texto)
+- **Fase 5:** automacoes/inbox avancado, relatorios, template editor,
+  intake forms
+- Safety & equipment: safety basico portado; equipment nao
 
 ## Estrutura
 - `src/` — interface (app.js, styles.css, updater.js, ai-settings.js)
