@@ -1,23 +1,24 @@
-// Verificacao de atualizacao (Tauri updater).
+// Verificacao de atualizacao (Tauri updater via global bridge).
 // So anda para frente, verifica assinatura, instala por cima sem duplicar.
-// Dados em %APPDATA% nao sao tocados.
+// Dados do usuario nao sao tocados.
 export async function checkForUpdates() {
   try {
-    const { check } = await import("@tauri-apps/plugin-updater");
-    const update = await check();
+    const updater = window.__TAURI__?.updater;
+    if (!updater) return { available: false, error: "browser preview" };
+    const update = await updater.check();
     if (!update) return { available: false };
     return { available: true, version: update.version, notes: update.body ?? "" };
   } catch (e) {
     return { available: false, error: String(e) };
   }
 }
-
 export async function installUpdate() {
-  const { check } = await import("@tauri-apps/plugin-updater");
-  const { relaunch } = await import("@tauri-apps/plugin-process");
-  const update = await check();
+  const updater = window.__TAURI__?.updater;
+  const process = window.__TAURI__?.process;
+  if (!updater) return false;
+  const update = await updater.check();
   if (!update) return false;
   await update.downloadAndInstall();
-  await relaunch();
+  if (process?.relaunch) await process.relaunch();
   return true;
 }
