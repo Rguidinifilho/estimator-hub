@@ -280,3 +280,31 @@ automation, and the Phase 4/5 AI/document layer.
 Every phase keeps §0: starts empty, deterministic math with tests,
 AI drafts only, consent before any cloud send, no embedded keys,
 nothing sent automatically, zero spend.
+
+## 10. Final status after Phases 4+5 (v0.3.0, 29/12/2026)
+
+Verified: local tree == repo tree (31 files, no size diffs), Node tests
+(project-math, phase4, phase5) pass, test build green — run 52561352349,
+artifact `estimator-hub-windows-installer` 3,981,474 bytes (~3.8 MB).
+No public release/tag.
+
+| Area | Windows v0.3.0 | Notes |
+|---|---|---|
+| Shell/Today/global search | done | 5 areas, KPIs, automation alerts, equipment due, global search |
+| Bids/tender lifecycle | done | CRUD/status, bid/no-bid score, RFI/compliance/risk/addenda registers |
+| Documents & files | done* | Upload/logo to `%APPDATA%/files/`, metadata SQLite, 50 MB cap, native WebView2 PDF viewer; *no offline PDF/DOCX text parser — paste text/copy-prompt |
+| AI review/Prefill/Ask/consistency | done | 7-pass Prefill, Ask AI with citations, deterministic + AI consistency; BYO key/Ollama/copy-prompt, consent, review queue |
+| Takeoff | done* | Manual + AI vision takeoff (draft, line-by-line approval); *no plan-room scale measurement markup |
+| Estimate | done | Approved-only totals, assemblies 06/11/12, scenarios, alternates/VE, history |
+| Supplier quotes | done | Scope-check, leveling, award |
+| Standards/proposal | done | Standards check, proposal studio (logo/template/versions/print-PDF) |
+| Projects execution | done | Schedule, submittals, COs, Billing/SOV+holdback, job cost, safety, procurement/POs, field logs, timecards, punch, closeout, equipment |
+| Library | done | Suppliers/products/rates/standards/certifications/templates/equipment, empty-start |
+| Manage | done | Local automations (in-app alerts only), reports print/CSV, template editor `{{placeholders}}`, intake forms + submissions, bulk CSV import + JSON validation, audit, backup |
+| AI centre | done | No-AI default; Gemini/OpenAI/Anthropic/OpenRouter own key in Credential Manager; Ollama; copy-prompt; no embedded keys |
+| Data | done | SQLite schema v3, transactional save, pre-migration backup, JSON export/import (keys excluded) |
+| Not portable standalone | n/a | Platform/owner AI, shared viewers/permissions, public intake URL, cloud blobs, automatic email, automation while app closed |
+| Roadmap on web too | n/a | Accounting/GPS/QuickBooks/Sage, DWG geometry, Gantt/CPM depth |
+
+Honest limits remain: no offline PDF/DOCX parser, no plan-room
+measurement, no Gantt/CPM. Everything else above is in the v0.3.0 build.
