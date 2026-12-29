@@ -18,7 +18,7 @@ instala por cima sem duplicar e sem tocar nos dados do usuario.
   Credential Manager, ou Ollama local, ou copy-prompt. Nenhuma chave embutida,
   ninguem gasta tokens de outra pessoa. Ver `docs/IA.md`.
 
-## Estado (Fases 1-3, 29/12/2026)
+## Estado (Fases 1-5, v0.3.0, 29/12/2026)
 **Fase 1:** nucleo funcional — 5 areas (Today/Bids/Projects/Library/Manage),
 stepper de 8 passos do tender, takeoff, estimate com markups (so linhas
 aprovadas contam), supplier quotes + scope-check copy-prompt, standards
@@ -45,16 +45,40 @@ deterministica em `src/project-math.js`, testada em
 `tests/project-math.test.mjs`. Tudo comeca vazio; nada e enviado
 automaticamente.
 
-### Gaps honestos vs plataforma web
-- **Fase 4:** AI takeoff a partir de desenhos, PDF viewer, AI Prefill em 7
-  passes, consistency check, Ask AI sobre documentos, upload de
-  arquivos/logo (hoje: colar texto)
-- **Fase 5:** automacoes/inbox avancado, relatorios, template editor,
-  intake forms
-- Safety & equipment: safety basico portado; equipment nao
+**Fase 4 — documentos e IA avancada (`src/phase4.js`):** upload de
+arquivos/desenhos/logo (binarios em `%APPDATA%/files/`, metadados no
+SQLite, max 50 MB), PDF viewer nativo do WebView2 (sem CDN; extracao de
+texto de PDF nao disponivel offline — colar texto ou copy-prompt), AI
+Prefill em 7 passes, consistency check deterministico + IA, Ask AI com
+citacoes, AI takeoff de desenho/foto (visao com a chave do usuario ou
+Ollama vision, ou copy-prompt; quantidades rascunho, aceite linha a
+linha). Schema v3.
+
+**Fase 5 — gestao (`src/phase5.js`):** automacoes locais (regras ->
+alertas in-app, nada enviado), relatorios imprimiveis (bid/estimate/
+proposal/project/library) + export CSV, template editor com
+`{{placeholders}}`, intake forms locais + submissoes, equipment register
+com vencimentos, bulk import CSV com preview/validacao e validacao JSON.
+
+**Paridade extra portada:** busca global, registros RFI/compliance/
+risco/addenda, procurement/POs, field logs, timecards, punch list,
+closeout, assemblies Div 06/11/12, cenarios, alternates/VE, historico
+de estimate, quote leveling + award, proposal studio (logo, template,
+versoes, print/PDF), bid/no-bid score, OpenRouter (chave do usuario).
+Inventario completo em `docs/PARITY.md`.
+
+### Limites honestos (nao portavel standalone / nao incluido)
+- IA da plataforma/dono, viewers compartilhados/permissoes, URL publica
+  de intake, blobs na nuvem, email automatico, automacao com app
+  fechado — nao existem num app local de usuario unico.
+- Sem parser de PDF/DOCX offline (viewer nativo + colar texto), sem
+  plan-room de medicao sobre desenho (AI takeoff + manual), sem
+  Gantt/CPM, sem integracao contabil/GPS (eram roadmap na web).
 
 ## Estrutura
-- `src/` — interface (app.js, styles.css, updater.js, ai-settings.js)
+- `src/` — interface (app.js, phase4.js, phase5.js, project-math.js, styles.css, updater.js)
+- `tests/` — testes Node (project-math, phase4, phase5)
+- `docs/PARITY.md` — inventario de paridade web x Windows
 - `src-tauri/` — shell Rust, Credential Manager + chamadas IA, icones, config
 - `.github/workflows/release-windows.yml` — build + release (tag v*.*.*)
 - `.github/workflows/build-test.yml` — build manual de teste (artefato, sem release)
