@@ -1,0 +1,20 @@
+{
+  "name": "estimator-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "ESTIMATOR HUB - Windows 11 desktop app (Tauri 2). Casework/millwork estimating, local-first.",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-updater": "^2",
+    "@tauri-apps/plugin-process": "^2"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}
