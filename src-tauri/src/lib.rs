@@ -7,6 +7,8 @@
 //   as chamadas de IA sao feitas aqui, no Rust, e a chave nunca e logada.
 use serde_json::{json, Value};
 
+mod db;
+
 const SERVICE: &str = "com.estimatorhub.app.ai";
 
 fn entry(provider: &str) -> Result<keyring::Entry, String> {
@@ -96,7 +98,10 @@ pub fn run() {
             ai_key_set,
             ai_key_status,
             ai_key_remove,
-            ai_call
+            ai_call,
+            db::db_load,
+            db::db_save,
+            db::db_info
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o ESTIMATOR HUB");
