@@ -22,7 +22,8 @@
     ],
     "security": {
       "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://github.com https://objects.githubusercontent.com https://api.openai.com https://api.anthropic.com https://generativelanguage.googleapis.com http://localhost:11434"
-    }
+    },
+    "withGlobalTauri": true
   },
   "bundle": {
     "active": true,
@@ -38,13 +39,19 @@
           "PortugueseBR"
         ]
       }
-    }
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ]
   },
   "plugins": {
     "updater": {
-      "pubkey": "PLACEHOLDER_SUBSTITUIR_PELA_CHAVE_PUBLICA_DO_UPDATER",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEREQTkyREI3QTU4QzlBMEIKUldRTG1veWx0eTJwM1hiRWJVMjhteFo1TGRoVWVURkxTQi9sMEVJS2dpWmxKZFQyNldzakRrY0MK",
       "endpoints": [
-        "https://github.com/OWNER/estimator-hub/releases/latest/download/latest.json"
+        "https://github.com/Rguidinifilho/estimator-hub/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"
